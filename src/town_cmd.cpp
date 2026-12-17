@@ -641,6 +641,117 @@ static void TownGenerateCargoBinomial(Town *t, TownProductionEffect tpe, uint8_t
 	}
 }
 
+/* ---------------------------------------------------------------------------------------------
+ * Diagnostyka rozbudowy miast (Urban2k, dashboard OpenTTD).
+ * Dla kazdego miasta liczy proby rozbudowy z TownTickHandler i ich wynik: co zbudowano albo
+ * dlaczego proba sie nie udala (pierwszy powod, ktory zakonczyl probe). Do tego liczniki
+ * zdarzen po drodze (nieudane proby postawienia domu z powodem). Co miesiac gospodarki
+ * dopisuje wiersze do <katalog osobisty>/town_growth_diag.csv i zeruje liczniki.
+ * Nie zmienia zachowania gry.
+ * ------------------------------------------------------------------------------------------ */
+enum GrowthDiag : uint8_t {
+	GD_ATTEMPT,                 ///< proba rozbudowy (wywolanie GrowTown z TownTickHandler)
+	GD_OK_HOUSE,                ///< zbudowano dom
+	GD_OK_ROAD,                 ///< zbudowano droge / most / tunel
+	GD_OK_CENTER_ROAD,          ///< brak drogi przy centrum - zbudowano kawalek drogi
+	GD_FAIL_NO_ROAD_NEAR_CENTER,///< brak drogi przy centrum i nie da sie jej zbudowac
+	GD_FAIL_DEAD_END,           ///< spacer utknal: z tego pola nie ma dalszej drogi
+	GD_FAIL_OTHER_TOWN_ROAD,    ///< spacer wszedl na droge innego miasta - koniec
+	GD_FAIL_STEPS_EXHAUSTED,    ///< wyczerpany limit krokow spaceru
+	GD_STOP_NO_ROADS_ALLOWED,   ///< koniec drogi, a miastu nie wolno budowac drog
+	GD_STOP_LEVEL_CROSSING,     ///< koniec drogi na torach, przejazdy zabronione
+	GD_STOP_ROAD_NOT_MODIFIABLE,///< typ drogi, ktorego miasto nie moze zmieniac
+	GD_STOP_GRID_NO_ROAD,       ///< siatka ulic nie przewiduje tu drogi
+	GD_STOP_ROAD_NOT_ALLOWED,   ///< (uklad oryginalny) droga niedozwolona w tym miejscu
+	GD_STOP_SLOPE,              ///< za dlugi odcinek drogi pod gore
+	GD_STOP_WATER,              ///< woda
+	GD_STOP_ROAD_BUILD_FAILED,  ///< proba zbudowania drogi nieudana (przeszkoda: tory, budynek, stacja...)
+	GD_EV_HOUSE_TILE_OCCUPIED,  ///< (zdarzenie) wybrane pole juz ma dom
+	GD_EV_HOUSE_LAYOUT_FORBIDS, ///< (zdarzenie) uklad ulic zabrania domu na tym polu
+	GD_EV_HOUSE_CANT_BUILD_HERE,///< (zdarzenie) pole zajete / nie nadaje sie (tory, przemysl, stacja, spadek...)
+	GD_EV_HOUSE_NO_TYPE_FITS,   ///< (zdarzenie) zaden typ domu nie pasuje (strefa, rozmiar, rok, warunki NewGRF)
+	GD_EV_HOUSE_ROADTYPE_FORBIDS,///< (zdarzenie) typ drogi nie pozwala na domy wzdluz niej
+	GD_EV_ROAD_CANT_GROW,       ///< (zdarzenie) miasto nie moze rozbudowac tej drogi (inny typ drogi)
+	/* Znikanie domow (poza probami rozbudowy) */
+	GD_RM_RENEWAL,              ///< odnowa zabudowy: gra zburzyla stary dom
+	GD_RENEWAL_REBUILT,         ///< odnowa: w miejsce starego postawiono nowy dom
+	GD_RENEWAL_NOT_TRIED,       ///< odnowa: los zdecydowal, ze nie budujemy nic w zamian (~5%)
+	GD_RENEWAL_FAILED,          ///< odnowa: proba postawienia nowego domu nieudana - zostaje puste pole
+	GD_RM_PLAYER,               ///< dom wyburzony przez gracza
+	GD_RM_TOWN,                 ///< dom wyburzony przez miasto (np. pod droge)
+	GD_RM_OTHER,                ///< dom wyburzony z innego powodu (budowa przemyslu, katastrofa...)
+	GD_RM_NEWGRF,               ///< dom zniszczony przez NewGRF (callback 21)
+	GD_END
+};
+static const char * const _growth_diag_names[GD_END] = {
+	"attempts", "ok_house", "ok_road", "ok_center_road",
+	"fail_no_road_near_center", "fail_dead_end", "fail_other_town_road", "fail_steps_exhausted",
+	"stop_no_roads_allowed", "stop_level_crossing", "stop_road_not_modifiable", "stop_grid_no_road",
+	"stop_road_not_allowed", "stop_slope", "stop_water", "stop_road_build_failed",
+	"ev_house_tile_occupied", "ev_house_layout_forbids", "ev_house_cant_build_here", "ev_house_no_type_fits",
+	"ev_house_roadtype_forbids", "ev_road_cant_grow",
+	"rm_renewal", "renewal_rebuilt", "renewal_not_tried", "renewal_failed",
+	"rm_player", "rm_town", "rm_other", "rm_newgrf",
+};
+static std::vector<std::array<uint32_t, GD_END>> _growth_diag;
+static bool _growth_diag_active = false;    ///< true tylko w trakcie proby z TownTickHandler
+static bool _growth_diag_has_result = false;
+static GrowthDiag _growth_diag_result = GD_FAIL_STEPS_EXHAUSTED;
+
+static void GrowthDiagCount(const Town *t, GrowthDiag what)
+{
+	size_t i = t->index.base();
+	if (_growth_diag.size() <= i) _growth_diag.resize(i + 1, std::array<uint32_t, GD_END>{});
+	_growth_diag[i][what]++;
+}
+
+/** Zdarzenie po drodze (nie konczy proby). */
+static void GrowthDiagEvent(const Town *t, GrowthDiag what)
+{
+	if (_growth_diag_active) GrowthDiagCount(t, what);
+}
+
+/** Wynik proby - zapamietuje pierwszy powod, ktory ja zakonczyl. */
+static void GrowthDiagResult(GrowthDiag what)
+{
+	if (_growth_diag_active && !_growth_diag_has_result) {
+		_growth_diag_result = what;
+		_growth_diag_has_result = true;
+	}
+}
+
+/** Dla newgrf_house.cpp: dom zniszczony przez NewGRF (callback 21). */
+void GrowthDiagHouseDestroyedByNewGRF(const Town *t)
+{
+	GrowthDiagCount(t, GD_RM_NEWGRF);
+}
+
+static void GrowthDiagWriteMonth()
+{
+	if (_growth_diag.empty()) return;
+	std::string path = _personal_dir + "town_growth_diag.csv";
+	bool is_new = !FileExists(path);
+	auto f = FileHandle::Open(path, "a");
+	if (!f.has_value()) return;
+	std::string out;
+	if (is_new) {
+		out += "econ_date,town_id";
+		for (uint i = 0; i < GD_END; i++) { out += ','; out += _growth_diag_names[i]; }
+		out += '\n';
+	}
+	for (size_t i = 0; i < _growth_diag.size(); i++) {
+		const auto &c = _growth_diag[i];
+		bool any = false;
+		for (uint k = 0; k < GD_END; k++) any |= c[k] != 0;
+		if (!any) continue;
+		out += fmt::format("{},{}", EconTime::CurDate().base(), i);
+		for (uint k = 0; k < GD_END; k++) out += fmt::format(",{}", c[k]);
+		out += '\n';
+	}
+	fwrite(out.data(), 1, out.size(), *f);
+	_growth_diag.clear();
+}
+
 /** @copydoc TileLoopProc */
 static void TileLoop_Town(TileIndex tile)
 {
@@ -719,8 +830,10 @@ static void TileLoop_Town(TileIndex tile)
 		t->time_until_rebuild = GB(r, 16, 8) + 192;
 
 		ClearTownHouse(t, tile);
+		GrowthDiagCount(t, GD_RM_RENEWAL);
 
 		/* Rebuild with another house? */
+		if (GB(r, 24, 8) < 12) GrowthDiagCount(t, GD_RENEWAL_NOT_TRIED);
 		if (GB(r, 24, 8) >= 12) {
 			/* If we are multi-tile houses, make sure to replace the house
 			 * closest to city center. If we do not do this, houses tend to
@@ -744,7 +857,7 @@ static void TileLoop_Town(TileIndex tile)
 			TownExpandModes modes{TownExpandMode::Buildings};
 			if (t->GetAllowBuildRoads()) modes.Set(TownExpandMode::Roads);
 
-			TryBuildTownHouse(t, tile, modes);
+			GrowthDiagCount(t, TryBuildTownHouse(t, tile, modes) ? GD_RENEWAL_REBUILT : GD_RENEWAL_FAILED);
 		}
 	}
 }
@@ -778,6 +891,8 @@ static CommandCost ClearTile_Town(TileIndex tile, DoCommandFlags flags)
 
 	ChangeTownRating(t, -rating, RATING_HOUSE_MINIMUM, flags);
 	if (flags.Test(DoCommandFlag::Execute)) {
+		GrowthDiagCount(t, Company::IsValidID(_current_company) ? GD_RM_PLAYER :
+				(flags.Test(DoCommandFlag::Town) || _current_company == OWNER_TOWN) ? GD_RM_TOWN : GD_RM_OTHER);
 		ClearTownHouse(t, tile);
 	}
 
@@ -932,98 +1047,6 @@ static void GetTileDesc_Town(TileIndex tile, TileDesc &td)
 }
 
 static bool GrowTown(Town *t, TownExpandModes modes);
-
-/* ---------------------------------------------------------------------------------------------
- * Diagnostyka rozbudowy miast (Urban2k, dashboard OpenTTD).
- * Dla kazdego miasta liczy proby rozbudowy z TownTickHandler i ich wynik: co zbudowano albo
- * dlaczego proba sie nie udala (pierwszy powod, ktory zakonczyl probe). Do tego liczniki
- * zdarzen po drodze (nieudane proby postawienia domu z powodem). Co miesiac gospodarki
- * dopisuje wiersze do <katalog osobisty>/town_growth_diag.csv i zeruje liczniki.
- * Nie zmienia zachowania gry.
- * ------------------------------------------------------------------------------------------ */
-enum GrowthDiag : uint8_t {
-	GD_ATTEMPT,                 ///< proba rozbudowy (wywolanie GrowTown z TownTickHandler)
-	GD_OK_HOUSE,                ///< zbudowano dom
-	GD_OK_ROAD,                 ///< zbudowano droge / most / tunel
-	GD_OK_CENTER_ROAD,          ///< brak drogi przy centrum - zbudowano kawalek drogi
-	GD_FAIL_NO_ROAD_NEAR_CENTER,///< brak drogi przy centrum i nie da sie jej zbudowac
-	GD_FAIL_DEAD_END,           ///< spacer utknal: z tego pola nie ma dalszej drogi
-	GD_FAIL_OTHER_TOWN_ROAD,    ///< spacer wszedl na droge innego miasta - koniec
-	GD_FAIL_STEPS_EXHAUSTED,    ///< wyczerpany limit krokow spaceru
-	GD_STOP_NO_ROADS_ALLOWED,   ///< koniec drogi, a miastu nie wolno budowac drog
-	GD_STOP_LEVEL_CROSSING,     ///< koniec drogi na torach, przejazdy zabronione
-	GD_STOP_ROAD_NOT_MODIFIABLE,///< typ drogi, ktorego miasto nie moze zmieniac
-	GD_STOP_GRID_NO_ROAD,       ///< siatka ulic nie przewiduje tu drogi
-	GD_STOP_ROAD_NOT_ALLOWED,   ///< (uklad oryginalny) droga niedozwolona w tym miejscu
-	GD_STOP_SLOPE,              ///< za dlugi odcinek drogi pod gore
-	GD_STOP_WATER,              ///< woda
-	GD_STOP_ROAD_BUILD_FAILED,  ///< proba zbudowania drogi nieudana (przeszkoda: tory, budynek, stacja...)
-	GD_EV_HOUSE_TILE_OCCUPIED,  ///< (zdarzenie) wybrane pole juz ma dom
-	GD_EV_HOUSE_LAYOUT_FORBIDS, ///< (zdarzenie) uklad ulic zabrania domu na tym polu
-	GD_EV_HOUSE_CANT_BUILD_HERE,///< (zdarzenie) pole zajete / nie nadaje sie (tory, przemysl, stacja, spadek...)
-	GD_EV_HOUSE_NO_TYPE_FITS,   ///< (zdarzenie) zaden typ domu nie pasuje (strefa, rozmiar, rok, warunki NewGRF)
-	GD_EV_HOUSE_ROADTYPE_FORBIDS,///< (zdarzenie) typ drogi nie pozwala na domy wzdluz niej
-	GD_EV_ROAD_CANT_GROW,       ///< (zdarzenie) miasto nie moze rozbudowac tej drogi (inny typ drogi)
-	GD_END
-};
-static const char * const _growth_diag_names[GD_END] = {
-	"attempts", "ok_house", "ok_road", "ok_center_road",
-	"fail_no_road_near_center", "fail_dead_end", "fail_other_town_road", "fail_steps_exhausted",
-	"stop_no_roads_allowed", "stop_level_crossing", "stop_road_not_modifiable", "stop_grid_no_road",
-	"stop_road_not_allowed", "stop_slope", "stop_water", "stop_road_build_failed",
-	"ev_house_tile_occupied", "ev_house_layout_forbids", "ev_house_cant_build_here", "ev_house_no_type_fits",
-	"ev_house_roadtype_forbids", "ev_road_cant_grow",
-};
-static std::vector<std::array<uint32_t, GD_END>> _growth_diag;
-static bool _growth_diag_active = false;    ///< true tylko w trakcie proby z TownTickHandler
-static bool _growth_diag_has_result = false;
-static GrowthDiag _growth_diag_result = GD_FAIL_STEPS_EXHAUSTED;
-
-static void GrowthDiagCount(const Town *t, GrowthDiag what)
-{
-	size_t i = t->index.base();
-	if (_growth_diag.size() <= i) _growth_diag.resize(i + 1, std::array<uint32_t, GD_END>{});
-	_growth_diag[i][what]++;
-}
-
-/** Zdarzenie po drodze (nie konczy proby). */
-static void GrowthDiagEvent(const Town *t, GrowthDiag what)
-{
-	if (_growth_diag_active) GrowthDiagCount(t, what);
-}
-
-/** Wynik proby - zapamietuje pierwszy powod, ktory ja zakonczyl. */
-static void GrowthDiagResult(GrowthDiag what)
-{
-	if (_growth_diag_active && !_growth_diag_has_result) {
-		_growth_diag_result = what;
-		_growth_diag_has_result = true;
-	}
-}
-
-static void GrowthDiagWriteMonth()
-{
-	if (_growth_diag.empty()) return;
-	std::string path = _personal_dir + "town_growth_diag.csv";
-	bool is_new = !FileExists(path);
-	auto f = FileHandle::Open(path, "a");
-	if (!f.has_value()) return;
-	std::string out;
-	if (is_new) {
-		out += "econ_date,town_id";
-		for (uint i = 0; i < GD_END; i++) { out += ','; out += _growth_diag_names[i]; }
-		out += '\n';
-	}
-	for (size_t i = 0; i < _growth_diag.size(); i++) {
-		const auto &c = _growth_diag[i];
-		if (c[GD_ATTEMPT] == 0) continue;
-		out += fmt::format("{},{}", EconTime::CurDate().base(), i);
-		for (uint k = 0; k < GD_END; k++) out += fmt::format(",{}", c[k]);
-		out += '\n';
-	}
-	fwrite(out.data(), 1, out.size(), *f);
-	_growth_diag.clear();
-}
 
 /**
  * Handle the town tick for a single town, by growing the town if desired.

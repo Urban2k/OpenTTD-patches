@@ -818,6 +818,8 @@ bool NewHouseTileLoop(TileIndex tile)
 		Town *t = Town::GetByTile(tile);
 		uint16_t callback_res = GetHouseCallback(CBID_HOUSE_DESTRUCTION, 0, 0, GetHouseType(tile), t, tile);
 		if (callback_res != CALLBACK_FAILED && Convert8bitBooleanCallback(hs->grf_prop.grffile, CBID_HOUSE_DESTRUCTION, callback_res)) {
+			extern void GrowthDiagHouseDestroyedByNewGRF(const Town *t);
+			GrowthDiagHouseDestroyedByNewGRF(t);
 			ClearTownHouse(t, tile);
 			return false;
 		}
