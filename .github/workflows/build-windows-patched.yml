@@ -1,0 +1,60 @@
+name: Build Windows x64 (patched)
+
+# Buduje tylko openttd.exe dla Windows x64 z tej galezi.
+# Uruchamia sie po kazdym pushu do galezi towns-grid-reach albo recznie.
+on:
+  push:
+    branches:
+    - towns-grid-reach
+  workflow_dispatch:
+
+jobs:
+  windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0   # pelna historia i tagi - z nich CMake wylicza wersje gry
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Setup vcpkg
+      id: vcpkg
+      uses: OpenTTD/actions/setup-vcpkg@v6
+
+    - name: Configure developer command prompt for tools
+      uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: x64
+
+    - name: Build tools
+      shell: bash
+      run: |
+        mkdir build-host
+        cd build-host
+        cmake ${GITHUB_WORKSPACE} -GNinja -DOPTION_TOOLS_ONLY=ON -DCMAKE_BUILD_TYPE=Release
+        cmake --build . --target tools
+
+    - name: Build openttd.exe
+      shell: bash
+      run: |
+        mkdir build
+        cd build
+        cmake ${GITHUB_WORKSPACE} \
+          -GNinja \
+          -DVCPKG_TARGET_TRIPLET=x64-windows-static \
+          -DCMAKE_TOOLCHAIN_FILE="${{ steps.vcpkg.outputs.vcpkg-cmake }}" \
+          -DHOST_BINARY_DIR=${GITHUB_WORKSPACE}/build-host \
+          -DCMAKE_BUILD_TYPE=Release
+        cmake --build . --target openttd
+
+    - name: Upload
+      uses: actions/upload-artifact@v4
+      with:
+        name: openttd-jgrpp-0.73.3-towns-grid-reach-win64
+        path: build/openttd.exe
+        retention-days: 30

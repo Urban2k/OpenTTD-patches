@@ -1931,7 +1931,10 @@ static bool GrowTownAtRoad(Town *t, TileIndex tile, TownExpandModes modes)
 
 		case TownLayout::Grid3x3:
 		case TownLayout::Grid2x2:
-			iterations = 10 + t->cache.num_houses * 1 / 9;
+			/* Patch (Urban2k): grid towns get the same search length as the original layout.
+			 * With * 1 / 9 the walk from the town centre rarely reaches the edge of a mature town,
+			 * so growth attempts fail and grid towns stop growing on free land. */
+			iterations = 10 + t->cache.num_houses * 4 / 9;
 			break;
 
 		default:
