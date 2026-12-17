@@ -63,6 +63,8 @@
 #include "scope.h"
 #include "3rdparty/robin_hood/robin_hood.h"
 
+#include "fileio_func.h"
+#include "core/format.hpp"
 #include "table/strings.h"
 #include "table/town_land.h"
 
@@ -931,6 +933,98 @@ static void GetTileDesc_Town(TileIndex tile, TileDesc &td)
 
 static bool GrowTown(Town *t, TownExpandModes modes);
 
+/* ---------------------------------------------------------------------------------------------
+ * Diagnostyka rozbudowy miast (Urban2k, dashboard OpenTTD).
+ * Dla kazdego miasta liczy proby rozbudowy z TownTickHandler i ich wynik: co zbudowano albo
+ * dlaczego proba sie nie udala (pierwszy powod, ktory zakonczyl probe). Do tego liczniki
+ * zdarzen po drodze (nieudane proby postawienia domu z powodem). Co miesiac gospodarki
+ * dopisuje wiersze do <katalog osobisty>/town_growth_diag.csv i zeruje liczniki.
+ * Nie zmienia zachowania gry.
+ * ------------------------------------------------------------------------------------------ */
+enum GrowthDiag : uint8_t {
+	GD_ATTEMPT,                 ///< proba rozbudowy (wywolanie GrowTown z TownTickHandler)
+	GD_OK_HOUSE,                ///< zbudowano dom
+	GD_OK_ROAD,                 ///< zbudowano droge / most / tunel
+	GD_OK_CENTER_ROAD,          ///< brak drogi przy centrum - zbudowano kawalek drogi
+	GD_FAIL_NO_ROAD_NEAR_CENTER,///< brak drogi przy centrum i nie da sie jej zbudowac
+	GD_FAIL_DEAD_END,           ///< spacer utknal: z tego pola nie ma dalszej drogi
+	GD_FAIL_OTHER_TOWN_ROAD,    ///< spacer wszedl na droge innego miasta - koniec
+	GD_FAIL_STEPS_EXHAUSTED,    ///< wyczerpany limit krokow spaceru
+	GD_STOP_NO_ROADS_ALLOWED,   ///< koniec drogi, a miastu nie wolno budowac drog
+	GD_STOP_LEVEL_CROSSING,     ///< koniec drogi na torach, przejazdy zabronione
+	GD_STOP_ROAD_NOT_MODIFIABLE,///< typ drogi, ktorego miasto nie moze zmieniac
+	GD_STOP_GRID_NO_ROAD,       ///< siatka ulic nie przewiduje tu drogi
+	GD_STOP_ROAD_NOT_ALLOWED,   ///< (uklad oryginalny) droga niedozwolona w tym miejscu
+	GD_STOP_SLOPE,              ///< za dlugi odcinek drogi pod gore
+	GD_STOP_WATER,              ///< woda
+	GD_STOP_ROAD_BUILD_FAILED,  ///< proba zbudowania drogi nieudana (przeszkoda: tory, budynek, stacja...)
+	GD_EV_HOUSE_TILE_OCCUPIED,  ///< (zdarzenie) wybrane pole juz ma dom
+	GD_EV_HOUSE_LAYOUT_FORBIDS, ///< (zdarzenie) uklad ulic zabrania domu na tym polu
+	GD_EV_HOUSE_CANT_BUILD_HERE,///< (zdarzenie) pole zajete / nie nadaje sie (tory, przemysl, stacja, spadek...)
+	GD_EV_HOUSE_NO_TYPE_FITS,   ///< (zdarzenie) zaden typ domu nie pasuje (strefa, rozmiar, rok, warunki NewGRF)
+	GD_EV_HOUSE_ROADTYPE_FORBIDS,///< (zdarzenie) typ drogi nie pozwala na domy wzdluz niej
+	GD_EV_ROAD_CANT_GROW,       ///< (zdarzenie) miasto nie moze rozbudowac tej drogi (inny typ drogi)
+	GD_END
+};
+static const char * const _growth_diag_names[GD_END] = {
+	"attempts", "ok_house", "ok_road", "ok_center_road",
+	"fail_no_road_near_center", "fail_dead_end", "fail_other_town_road", "fail_steps_exhausted",
+	"stop_no_roads_allowed", "stop_level_crossing", "stop_road_not_modifiable", "stop_grid_no_road",
+	"stop_road_not_allowed", "stop_slope", "stop_water", "stop_road_build_failed",
+	"ev_house_tile_occupied", "ev_house_layout_forbids", "ev_house_cant_build_here", "ev_house_no_type_fits",
+	"ev_house_roadtype_forbids", "ev_road_cant_grow",
+};
+static std::vector<std::array<uint32_t, GD_END>> _growth_diag;
+static bool _growth_diag_active = false;    ///< true tylko w trakcie proby z TownTickHandler
+static bool _growth_diag_has_result = false;
+static GrowthDiag _growth_diag_result = GD_FAIL_STEPS_EXHAUSTED;
+
+static void GrowthDiagCount(const Town *t, GrowthDiag what)
+{
+	size_t i = t->index.base();
+	if (_growth_diag.size() <= i) _growth_diag.resize(i + 1, std::array<uint32_t, GD_END>{});
+	_growth_diag[i][what]++;
+}
+
+/** Zdarzenie po drodze (nie konczy proby). */
+static void GrowthDiagEvent(const Town *t, GrowthDiag what)
+{
+	if (_growth_diag_active) GrowthDiagCount(t, what);
+}
+
+/** Wynik proby - zapamietuje pierwszy powod, ktory ja zakonczyl. */
+static void GrowthDiagResult(GrowthDiag what)
+{
+	if (_growth_diag_active && !_growth_diag_has_result) {
+		_growth_diag_result = what;
+		_growth_diag_has_result = true;
+	}
+}
+
+static void GrowthDiagWriteMonth()
+{
+	if (_growth_diag.empty()) return;
+	std::string path = _personal_dir + "town_growth_diag.csv";
+	bool is_new = !FileExists(path);
+	auto f = FileHandle::Open(path, "a");
+	if (!f.has_value()) return;
+	std::string out;
+	if (is_new) {
+		out += "econ_date,town_id";
+		for (uint i = 0; i < GD_END; i++) { out += ','; out += _growth_diag_names[i]; }
+		out += '\n';
+	}
+	for (size_t i = 0; i < _growth_diag.size(); i++) {
+		const auto &c = _growth_diag[i];
+		if (c[GD_ATTEMPT] == 0) continue;
+		out += fmt::format("{},{}", EconTime::CurDate().base(), i);
+		for (uint k = 0; k < GD_END; k++) out += fmt::format(",{}", c[k]);
+		out += '\n';
+	}
+	fwrite(out.data(), 1, out.size(), *f);
+	_growth_diag.clear();
+}
+
 /**
  * Handle the town tick for a single town, by growing the town if desired.
  * @param t The town to try growing.
@@ -942,7 +1036,14 @@ static void TownTickHandler(Town *t)
 		if (t->GetAllowBuildRoads()) modes.Set(TownExpandMode::Roads);
 		int i = (int)t->grow_counter - 1;
 		if (i < 0) {
-			if (GrowTown(t, modes)) {
+			_growth_diag_active = true;
+			_growth_diag_has_result = false;
+			_growth_diag_result = GD_FAIL_STEPS_EXHAUSTED;
+			const bool grew = GrowTown(t, modes);
+			_growth_diag_active = false;
+			GrowthDiagCount(t, GD_ATTEMPT);
+			GrowthDiagCount(t, _growth_diag_has_result ? _growth_diag_result : (grew ? GD_OK_HOUSE : GD_FAIL_STEPS_EXHAUSTED));
+			if (grew) {
 				i = t->growth_rate;
 			} else {
 				/* If growth failed wait a bit before retrying */
@@ -1609,9 +1710,9 @@ static TownGrowthResult GrowTownInTile(TileIndex *tile_ptr, RoadBits cur_rb, Dia
 		/* Tile has no road.
 		 * We will return TownGrowthResult::SearchStopped to say that this is the last iteration. */
 
-		if (!TownAllowedToBuildRoads(modes)) return TownGrowthResult::SearchStopped;
-		if (!t1->GetAllowBuildLevelCrossings() && IsTileType(tile, TileType::Railway)) return TownGrowthResult::SearchStopped;
-		if (!MayTownModifyRoad(tile)) return TownGrowthResult::SearchStopped;
+		if (!TownAllowedToBuildRoads(modes)) { GrowthDiagResult(GD_STOP_NO_ROADS_ALLOWED); return TownGrowthResult::SearchStopped; }
+		if (!t1->GetAllowBuildLevelCrossings() && IsTileType(tile, TileType::Railway)) { GrowthDiagResult(GD_STOP_LEVEL_CROSSING); return TownGrowthResult::SearchStopped; }
+		if (!MayTownModifyRoad(tile)) { GrowthDiagResult(GD_STOP_ROAD_NOT_MODIFIABLE); return TownGrowthResult::SearchStopped; }
 
 		/* Remove hills etc */
 		if (!_settings_game.construction.build_on_slopes || Chance16(1, 6)) LevelTownLand(tile);
@@ -1623,12 +1724,12 @@ static TownGrowthResult GrowTownInTile(TileIndex *tile_ptr, RoadBits cur_rb, Dia
 			case TownLayout::Grid3x3:
 			case TownLayout::Grid2x2:
 				rcmd = GetTownRoadGridElement(t1, tile, target_dir);
-				if (rcmd.None()) return TownGrowthResult::SearchStopped;
+				if (rcmd.None()) { GrowthDiagResult(GD_STOP_GRID_NO_ROAD); return TownGrowthResult::SearchStopped; }
 				break;
 
 			case TownLayout::BetterRoads:
 			case TownLayout::Original:
-				if (!IsRoadAllowedHere(t1, tile, target_dir)) return TownGrowthResult::SearchStopped;
+				if (!IsRoadAllowedHere(t1, tile, target_dir)) { GrowthDiagResult(GD_STOP_ROAD_NOT_ALLOWED); return TownGrowthResult::SearchStopped; }
 
 				DiagDirection source_dir = ReverseDiagDir(target_dir);
 
@@ -1640,11 +1741,12 @@ static TownGrowthResult GrowTownInTile(TileIndex *tile_ptr, RoadBits cur_rb, Dia
 				if (!IsRoadAllowedHere(t1, TileAddByDiagDir(tile, target_dir), target_dir)) {
 					/* A road is not allowed to continue the randomized road,
 					 *  return if the road we're trying to build is curved. */
-					if (target_dir != ReverseDiagDir(source_dir)) return TownGrowthResult::SearchStopped;
+					if (target_dir != ReverseDiagDir(source_dir)) { GrowthDiagResult(GD_STOP_ROAD_NOT_ALLOWED); return TownGrowthResult::SearchStopped; }
 
 					/* Return if neither side of the new road is a house */
 					if (!IsTileType(TileAddByDiagDir(tile, ChangeDiagDir(target_dir, DiagDirDiff::Right90)), TileType::House) &&
 							!IsTileType(TileAddByDiagDir(tile, ChangeDiagDir(target_dir, DiagDirDiff::Left90)), TileType::House)) {
+						GrowthDiagResult(GD_STOP_ROAD_NOT_ALLOWED);
 						return TownGrowthResult::SearchStopped;
 					}
 
@@ -1681,15 +1783,16 @@ static TownGrowthResult GrowTownInTile(TileIndex *tile_ptr, RoadBits cur_rb, Dia
 				}
 				if (!ok) {
 					/* All tested tiles had the same incline, disallow road */
-					return TownGrowthResult::SearchStopped;;
+					GrowthDiagResult(GD_STOP_SLOPE);
+					return TownGrowthResult::SearchStopped;
 				}
 			}
 		}
 
 	} else if (target_dir < DiagDirection::End && !cur_rb.Any(DiagDirToRoadBits(ReverseDiagDir(target_dir)))) {
-		if (!TownCanGrowRoad(tile)) return TownGrowthResult::Continue;
+		if (!TownCanGrowRoad(tile)) { GrowthDiagEvent(t1, GD_EV_ROAD_CANT_GROW); return TownGrowthResult::Continue; }
 
-		if (!TownAllowedToBuildRoads(modes)) return TownGrowthResult::SearchStopped;
+		if (!TownAllowedToBuildRoads(modes)) { GrowthDiagResult(GD_STOP_NO_ROADS_ALLOWED); return TownGrowthResult::SearchStopped; }
 
 		/* Continue building on a partial road.
 		 * Should be always OK, so we only generate
@@ -1793,6 +1896,7 @@ static TownGrowthResult GrowTownInTile(TileIndex *tile_ptr, RoadBits cur_rb, Dia
 
 				case TownLayout::Grid3x3: // Use 2x2 grid afterwards!
 					if (GrowTownWithExtraHouse(t1, TileAddByDiagDir(house_tile, target_dir), modes)) {
+						GrowthDiagResult(GD_OK_HOUSE);
 						result = TownGrowthResult::Succeed;
 					}
 					[[fallthrough]];
@@ -1804,6 +1908,7 @@ static TownGrowthResult GrowTownInTile(TileIndex *tile_ptr, RoadBits cur_rb, Dia
 
 				case TownLayout::BetterRoads: // Use original afterwards!
 					if (GrowTownWithExtraHouse(t1, TileAddByDiagDir(house_tile, target_dir), modes)) {
+						GrowthDiagResult(GD_OK_HOUSE);
 						result = TownGrowthResult::Succeed;
 					}
 					[[fallthrough]];
@@ -1817,7 +1922,10 @@ static TownGrowthResult GrowTownInTile(TileIndex *tile_ptr, RoadBits cur_rb, Dia
 			}
 		}
 
-		allow_house &= RoadTypesAllowHouseHere(house_tile);
+		if (allow_house && !RoadTypesAllowHouseHere(house_tile)) {
+			GrowthDiagEvent(t1, GD_EV_HOUSE_ROADTYPE_FORBIDS);
+			allow_house = false;
+		}
 
 		if (allow_house) {
 			/* Build a house, but not if there already is a house there. */
@@ -1828,35 +1936,42 @@ static TownGrowthResult GrowTownInTile(TileIndex *tile_ptr, RoadBits cur_rb, Dia
 				/* And build a house.
 				 * Set result to -1 if we managed to build it. */
 				if (TryBuildTownHouse(t1, house_tile, modes)) {
+					GrowthDiagResult(GD_OK_HOUSE);
 					result = TownGrowthResult::Succeed;
 				}
+			} else {
+				GrowthDiagEvent(t1, GD_EV_HOUSE_TILE_OCCUPIED);
 			}
 			return result;
 		}
 
-		if (!TownCanGrowRoad(tile)) return result;
+		if (!TownCanGrowRoad(tile)) { GrowthDiagEvent(t1, GD_EV_ROAD_CANT_GROW); return result; }
 	}
 
 	/* Return if a water tile */
-	if (HasTileWaterGround(tile)) return TownGrowthResult::SearchStopped;
+	if (HasTileWaterGround(tile)) { GrowthDiagResult(GD_STOP_WATER); return TownGrowthResult::SearchStopped; }
 
 	/* Make the roads look nicer */
 	rcmd = CleanUpRoadBits(tile, rcmd);
-	if (rcmd.None()) return TownGrowthResult::SearchStopped;
+	if (rcmd.None()) { GrowthDiagResult(GD_STOP_GRID_NO_ROAD); return TownGrowthResult::SearchStopped; }
 
 	/* Only use the target direction for bridges and tunnels to ensure they're connected.
 	 * The target_dir is as computed previously according to town layout, so
 	 * it will match it perfectly. */
 	if (GrowTownWithBridge(t1, tile, target_dir)) {
+		GrowthDiagResult(GD_OK_ROAD);
 		return TownGrowthResult::Succeed;
 	}
 	if (GrowTownWithTunnel(t1, tile, target_dir)) {
+		GrowthDiagResult(GD_OK_ROAD);
 		return TownGrowthResult::Succeed;
 	}
 
 	if (GrowTownWithRoad(t1, tile, rcmd)) {
+		GrowthDiagResult(GD_OK_ROAD);
 		return TownGrowthResult::Succeed;
 	}
+	GrowthDiagResult(GD_STOP_ROAD_BUILD_FAILED);
 	return TownGrowthResult::SearchStopped;
 }
 
@@ -1963,7 +2078,7 @@ static bool GrowTownAtRoad(Town *t, TileIndex tile, TownExpandModes modes)
 			/* Crossed bridge/tunnel, no need to mask bits */
 			cur_rb = GetTownRoadBits(tile);
 		}
-		if (cur_rb.None()) return false;
+		if (cur_rb.None()) { GrowthDiagResult(GD_FAIL_DEAD_END); return false; }
 
 		const bool custom_bridge_head = IsRoadCustomBridgeHeadTile(tile);
 		if (IsTileType(tile, TileType::TunnelBridge) && !custom_bridge_head) {
@@ -1977,7 +2092,7 @@ static bool GrowTownAtRoad(Town *t, TileIndex tile, TownExpandModes modes)
 			/* Select a random bit from the blockmask, walk a step
 			 * and continue the search from there. */
 			do {
-				if (cur_rb.None()) return false;
+				if (cur_rb.None()) { GrowthDiagResult(GD_FAIL_DEAD_END); return false; }
 				RoadBits target_bits;
 				do {
 					target_dir = RandomRange(DiagDirection::End);
@@ -1991,6 +2106,7 @@ static bool GrowTownAtRoad(Town *t, TileIndex tile, TownExpandModes modes)
 		if (IsTileType(tile, TileType::Road) && !IsRoadDepot(tile) && HasTileRoadType(tile, RoadTramType::Road)) {
 			/* Don't allow building over roads of other cities */
 			if (IsRoadOwner(tile, RoadTramType::Road, OWNER_TOWN) && Town::GetByTile(tile) != t) {
+				GrowthDiagResult(GD_FAIL_OTHER_TOWN_ROAD);
 				return false;
 			} else if (IsRoadOwner(tile, RoadTramType::Road, OWNER_NONE) && _game_mode == GameMode::Editor) {
 				/* If we are in the SE, and this road-piece has no town owner yet, it just found an
@@ -2003,6 +2119,7 @@ static bool GrowTownAtRoad(Town *t, TileIndex tile, TownExpandModes modes)
 		/* Max number of times is checked. */
 	} while (--iterations >= 0);
 
+	GrowthDiagResult(GD_FAIL_STEPS_EXHAUSTED);
 	return false;
 }
 
@@ -2070,6 +2187,7 @@ static bool GrowTown(Town *t, TownExpandModes modes)
 				if (Command<Commands::LandscapeClear>::Do({DoCommandFlag::Auto, DoCommandFlag::NoWater, DoCommandFlag::Town}, tile).Succeeded()) {
 					RoadType rt = GetTownRoadType();
 					Command<Commands::BuildRoad>::Do({DoCommandFlag::Execute, DoCommandFlag::Auto}, tile, GenRandomRoadBits(), rt, {}, t->index, BuildRoadFlags::None);
+					GrowthDiagResult(GD_OK_CENTER_ROAD);
 					return true;
 				}
 			}
@@ -2077,6 +2195,7 @@ static bool GrowTown(Town *t, TownExpandModes modes)
 		}
 	}
 
+	GrowthDiagResult(GD_FAIL_NO_ROAD_NEAR_CENTER);
 	return false;
 }
 
@@ -3166,10 +3285,10 @@ static void BuildTownHouse(Town *t, TileIndex tile, const HouseSpec *hs, HouseID
 static bool TryBuildTownHouse(Town *t, TileIndex tile, TownExpandModes modes)
 {
 	/* forbidden building here by town layout */
-	if (!TownLayoutAllowsHouseHere(t, TileArea(tile, 1, 1), modes)) return false;
+	if (!TownLayoutAllowsHouseHere(t, TileArea(tile, 1, 1), modes)) { GrowthDiagEvent(t, GD_EV_HOUSE_LAYOUT_FORBIDS); return false; }
 
 	/* no house allowed at all, bail out */
-	if (CanBuildHouseHere(tile, t->index, {}).Failed()) return false;
+	if (CanBuildHouseHere(tile, t->index, {}).Failed()) { GrowthDiagEvent(t, GD_EV_HOUSE_CANT_BUILD_HERE); return false; }
 
 	bool above_snowline = _settings_game.game_creation.landscape == LandscapeType::Arctic && IsTileMaxZAbove(tile, HighestSnowLine());
 	HouseZone zone = GetTownRadiusGroup(t, tile);
@@ -3232,6 +3351,7 @@ static bool TryBuildTownHouse(Town *t, TileIndex tile, TownExpandModes modes)
 		return true;
 	}
 
+	GrowthDiagEvent(t, GD_EV_HOUSE_NO_TYPE_FITS);
 	return false;
 }
 
@@ -4714,6 +4834,8 @@ Town::AcceptedHistory SumHistory(std::span<const Town::AcceptedHistory> history)
 
 void TownsMonthlyLoop()
 {
+	GrowthDiagWriteMonth();
+
 	for (Town *t : Town::Iterate()) {
 		/* Check for active town actions and decrement their counters. */
 		if (t->road_build_months != 0) t->road_build_months--;
